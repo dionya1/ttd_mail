@@ -7,6 +7,7 @@ local Settings = getgenv().AutoMailSettings or {
     ClaimDelay = 2.5,     -- base pause between claims (s)
     ClaimJitter = 2.0,    -- extra random pause (s)
     DryRun = false,       -- true = log what would be claimed, click nothing
+    AntiAfk = true,       -- stop Roblox's 20-minute idle kick
 }
 
 local Players = game:GetService("Players")
@@ -51,6 +52,19 @@ local function ensureFilter()
     return state
 end
 local canaryState = ensureFilter()
+
+-- 1b. anti-AFK --------------------------------------------------------------
+-- Roblox fires LocalPlayer.Idled after ~2 minutes without input and kicks at
+-- 20. A virtual right click on Idled counts as input and resets that timer.
+local afkConnection
+if Settings.AntiAfk ~= false then
+    local VirtualUser = game:GetService("VirtualUser")
+    afkConnection = LP.Idled:Connect(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+        log("anti-afk: idle input sent")
+    end)
+end
 
 -- 2. zone ------------------------------------------------------------------
 local lobby = nil -- the map currently replicated (Lobby in the lobby, other maps in a match)
@@ -520,6 +534,7 @@ getgenv().__TTDAutoMail = {
     Stop = function()
         running = false
         clearHazards()
+        if afkConnection then afkConnection:Disconnect() afkConnection = nil end
         log("stopped | canaries blocked this session:", canaryState.blocked)
     end,
     Status = function()
