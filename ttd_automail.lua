@@ -27,7 +27,9 @@ local Settings = getgenv().AutoMailSettings or {
     sendMessage = "gift",                 -- package message
     SendDelay = 8,                        -- pause before the next send attempt (s)
     SendJitter = 4,                       -- extra random pause before the next send (s)
-    DisableAccepting = true,              -- after sending: turn every "Accepting" row to No
+    DisableAccepting = false,             -- after sending: turn every "Accepting" row to No
+                                          -- (the game flags the burst of those remotes: keep off
+                                          --  unless you really want packages rejected)
 }
 
 local Players = game:GetService("Players")
@@ -576,7 +578,7 @@ local function disableAccepting(po)
     end
     if not settingsFrame.Visible then
         openSettingsTab(po)
-        task.wait(0.6)
+        task.wait(1.2)
     end
     local pressed = 0
     local before = getthreadidentity()
@@ -586,10 +588,11 @@ local function disableAccepting(po)
             local connections = getconnections(button.Activated)
             for _, connection in ipairs(connections) do
                 pcall(connection.Function, button)
-                task.wait(0.05)
+                task.wait(0.1)
             end
             pressed = pressed + 1
-            task.wait(0.08 + math.random() * 0.07)
+            -- one press every ~2 s: the game flags a burst of these remotes
+            task.wait(1.6 + math.random() * 0.8)
         end
     end
     setthreadidentity(before)
@@ -720,10 +723,17 @@ local function sendOnce()
     log((ok and "sent " or "send not confirmed: "), amount, "gems ->", receiver, "| gems:", gemsAfter, "coins:", coinsAfter, "| dialog:", info)
     if not ok then logOnce("sendfail", "gift was not confirmed -- check the dialog text.") end
     ws_track({ Gems = gemsAfter or 0, Coins = coinsAfter or 0, Sent = ok and amount or 0 })
+    -- the game leaves the dialog visible with its one-shot handler already
+    -- fired; hide it locally before anything else touches the UI
+    alert.Visible = false
+    task.wait(0.4)
     if ok then
         finished = true -- from here the account neither claims nor accepts mail
-        -- the account has done its job: stop accepting packages from now on
-        disableAccepting(po)
+        if Settings.DisableAccepting then
+            -- slow, one press every ~2 s: a burst of these remotes is what the
+            -- game flags, and it is why this is off by default
+            disableAccepting(po)
+        end
         -- W Service: the account is done, move it to the folder's
         -- "Finished accounts go to" pool and let a spare take the slot.
         local reason = ("sent %d gems to %s"):format(amount, receiver)
@@ -733,9 +743,6 @@ local function sendOnce()
             running = false -- the platform moves the account; don't send twice
         end
     end
-    -- the game leaves the dialog visible with its one-shot handler already
-    -- fired; hide it locally so the next Send starts from a clean dialog
-    alert.Visible = false
     return true
 end
 
