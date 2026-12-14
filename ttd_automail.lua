@@ -1,5 +1,16 @@
 if not game:IsLoaded() then game.Loaded:Wait() end
+if not getgenv then getgenv = function() return _G end end
 if getgenv().__TTDAutoMail then getgenv().__TTDAutoMail.Stop() end
+
+-- W Service (universal folder) adds this table to the script's environment.
+-- Outside W Service it is simply nil, so the same file still runs in an executor.
+local WS = rawget(getfenv(0), "WService") or (getgenv and getgenv().WService) or nil
+local function ws_finish(reason)
+    if WS and WS.finish then pcall(WS.finish, reason) end
+end
+local function ws_track(fields)
+    if WS and WS.track then pcall(WS.track, fields) end
+end
 
 local Settings = getgenv().AutoMailSettings or {
     AutoWalk = true,      -- walk to the Post Office when out of the zone
@@ -16,6 +27,7 @@ local Settings = getgenv().AutoMailSettings or {
     sendMessage = "gift",                 -- package message
     SendDelay = 8,                        -- pause before the next send attempt (s)
     SendJitter = 4,                       -- extra random pause before the next send (s)
+    DisableAccepting = true,              -- after sending: turn every "Accepting" row to No
 }
 
 local Players = game:GetService("Players")
@@ -31,6 +43,7 @@ local running = true
 local claimedIds = {}
 local loggedOnce = {}
 local lastSendTry = 0
+local finished = false -- set after a gift goes out: no more claiming, no more sending
 
 local function log(...) print("[AutoMail]", ...) end
 local function logOnce(key, ...)
@@ -533,6 +546,57 @@ local function openSendTab(po)
     return ok
 end
 
+-- Settings tab: the "Accepting ..." rows are Yes/No pairs. Pressing No turns
+-- that category off, so the account stops accepting packages.
+local function openSettingsTab(po)
+    local holder = po:FindFirstChild("SettingsBtn")
+    local button = holder and (holder:FindFirstChild("SettingsButton") or holder:FindFirstChild("SettingsPicture", true))
+    if not button then return false end
+    local connections = getconnections(button.Activated)
+    if #connections == 0 then return false end
+    local before = getthreadidentity()
+    setthreadidentity(2)
+    local ok = pcall(function()
+        for _, connection in ipairs(connections) do
+            connection.Function(button)
+            task.wait(0.05 + math.random() * 0.05)
+        end
+    end)
+    setthreadidentity(before)
+    return ok
+end
+
+local function disableAccepting(po)
+    if Settings.DisableAccepting == false then return false end
+    local settingsFrame = po.Menus and po.Menus:FindFirstChild("Settings")
+    local panel = settingsFrame and settingsFrame:FindFirstChild("Settings")
+    if not panel then
+        logOnce("nosettings", "Settings panel not found -- accepting left as is.")
+        return false
+    end
+    if not settingsFrame.Visible then
+        openSettingsTab(po)
+        task.wait(0.6)
+    end
+    local pressed = 0
+    local before = getthreadidentity()
+    setthreadidentity(2)
+    for _, button in ipairs(panel:GetDescendants()) do
+        if button:IsA("GuiButton") and button.Name == "NoButton" then
+            local connections = getconnections(button.Activated)
+            for _, connection in ipairs(connections) do
+                pcall(connection.Function, button)
+                task.wait(0.05)
+            end
+            pressed = pressed + 1
+            task.wait(0.08 + math.random() * 0.07)
+        end
+    end
+    setthreadidentity(before)
+    log("accepting off: pressed", pressed, "No buttons")
+    return pressed > 0
+end
+
 -- Click a button the way the engine does: every Activated handler runs, in
 -- its own thread (game handlers can yield while they wait on a dialog).
 local function clickButton(button)
@@ -568,6 +632,7 @@ local function leaderValue(name)
 end
 
 local function canSend()
+    if finished then return false end
     if Settings.DryRun or Settings.AutoSend == false then return false end
     local amount = tonumber(Settings.mingems)
     if not amount or amount <= 0 then return false end
@@ -654,6 +719,20 @@ local function sendOnce()
     local ok = gemsAfter ~= nil and beforeGems ~= nil and gemsAfter < beforeGems
     log((ok and "sent " or "send not confirmed: "), amount, "gems ->", receiver, "| gems:", gemsAfter, "coins:", coinsAfter, "| dialog:", info)
     if not ok then logOnce("sendfail", "gift was not confirmed -- check the dialog text.") end
+    ws_track({ Gems = gemsAfter or 0, Coins = coinsAfter or 0, Sent = ok and amount or 0 })
+    if ok then
+        finished = true -- from here the account neither claims nor accepts mail
+        -- the account has done its job: stop accepting packages from now on
+        disableAccepting(po)
+        -- W Service: the account is done, move it to the folder's
+        -- "Finished accounts go to" pool and let a spare take the slot.
+        local reason = ("sent %d gems to %s"):format(amount, receiver)
+        ws_finish(reason)
+        log("finished:", reason)
+        if WS and WS.finish then
+            running = false -- the platform moves the account; don't send twice
+        end
+    end
     -- the game leaves the dialog visible with its one-shot handler already
     -- fired; hide it locally so the next Send starts from a clean dialog
     alert.Visible = false
@@ -692,6 +771,7 @@ getgenv().__TTDAutoMail = {
 
 task.spawn(function()
     log("started.")
+    ws_track({ Gems = leaderValue("Gems") or 0, Coins = leaderValue("Coins") or 0 })
     local walking = false
     local lastTabTry = 0
     local lastExitTry = 0
@@ -704,7 +784,7 @@ task.spawn(function()
             task.wait(2)
         elseif not root or not hum then
             task.wait(1)
-        elseif Settings.AutoWalk and not (inZone(root) or frameOpen()) then
+        elseif Settings.AutoWalk and not finished and not (inZone(root) or frameOpen()) then
             if not walking then
                 walking = true
                 log("walking to the Post Office...")
@@ -719,7 +799,7 @@ task.spawn(function()
             walking = false
             local po, scrolling = getReceiveFrame()
             if not po then
-                if Settings.AutoWalk and inZone(root) and tick() - lastExitTry > 12 then
+                if Settings.AutoWalk and not finished and inZone(root) and tick() - lastExitTry > 12 then
                     lastExitTry = tick()
                     log("frame closed -- stepping out and coming back in.")
                     leaveAndReturn()
@@ -728,6 +808,11 @@ task.spawn(function()
                 end
             else
                 -- active tab work
+                if finished then
+                    -- gift already sent: reject anything new, stay put
+                    logOnce("done", "finished -- not accepting any more packages.")
+                    task.wait(Settings.CheckInterval)
+                else
                 local hasMail = scrolling and #pendingPackages(scrolling) > 0
                 if scrolling and hasMail then
                     while running and claimOnce() do
@@ -756,6 +841,7 @@ task.spawn(function()
                     else
                         task.wait(0.5)
                     end
+                end
                 end
             end
             task.wait(Settings.CheckInterval)
