@@ -738,19 +738,23 @@ local function sendOnce()
     alert.Visible = false
     task.wait(0.4)
     if ok then
-        finished = true -- from here the account neither claims nor accepts mail
         if Settings.DisableAccepting then
             -- slow, one press every ~2 s: a burst of these remotes is what the
             -- game flags, and it is why this is off by default
             disableAccepting(po)
         end
-        -- W Service: the account is done, move it to the folder's
-        -- "Finished accounts go to" pool and let a spare take the slot.
         local reason = ("sent %d gems to %s"):format(amount, receiver)
-        ws_finish(reason)
-        log("finished:", reason)
         if WS and WS.finish then
+            -- W Service: the account is done, move it to the folder's
+            -- "Finished accounts go to" pool and let a spare take the slot.
+            finished = true
+            ws_finish(reason)
+            log("finished:", reason)
             running = false -- the platform moves the account; don't send twice
+        else
+            -- plain executor: keep draining. Next time the balance is back
+            -- above mingems, the loop sends the whole balance again.
+            log("sent; waiting for the balance to pass", tostring(Settings.mingems), "again")
         end
     end
     return true
