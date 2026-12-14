@@ -8,8 +8,8 @@ if getgenv().__TTDAutoMail then getgenv().__TTDAutoMail.Stop() end
 --   mingems        send the WHOLE balance once it reaches this number
 --   user_receivers one of these is picked at random for every gift
 getgenv().AutoMailSettings = getgenv().AutoMailSettings or {
-    mingems = "1000000",
-    user_receivers = { "Pal04kaa" },
+    mingems = "100",
+    user_receivers = {},
     sendMessage = "gift",
     DisableAccepting = false,
 }
