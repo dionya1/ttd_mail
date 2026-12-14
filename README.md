@@ -1,3 +1,4 @@
+```lua
 getgenv().AutoMailSettings = {
     AutoWalk = true,
     AntiAfk = true,
@@ -7,3 +8,4 @@ getgenv().AutoMailSettings = {
     sendMessage = "gift",
 }
 loadstring(game:HttpGet("https://raw.githubusercontent.com/dionya1/ttd_mail/refs/heads/main/ttd_automail.lua"))()
+```
