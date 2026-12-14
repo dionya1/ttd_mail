@@ -12,7 +12,7 @@ local function ws_track(fields)
     if WS and WS.track then pcall(WS.track, fields) end
 end
 
-local Settings = getgenv().AutoMailSettings or {
+local DEFAULTS = {
     AutoWalk = true,      -- walk to the Post Office when out of the zone
     CheckInterval = 4,    -- idle poll while out of the zone (s)
     ClaimDelay = 2.5,     -- base pause between claims (s)
@@ -31,6 +31,16 @@ local Settings = getgenv().AutoMailSettings or {
                                           -- (the game flags the burst of those remotes: keep off
                                           --  unless you really want packages rejected)
 }
+
+-- A config table from getgenv() may hold only a few keys; everything it does
+-- not name keeps the default, so a short config never leaves a nil behind.
+local Settings = {}
+for key, value in pairs(DEFAULTS) do Settings[key] = value end
+local custom = getgenv().AutoMailSettings
+if type(custom) == "table" then
+    for key, value in pairs(custom) do Settings[key] = value end
+    getgenv().AutoMailSettings = Settings
+end
 
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -815,11 +825,6 @@ task.spawn(function()
                 end
             else
                 -- active tab work
-                if finished then
-                    -- gift already sent: reject anything new, stay put
-                    logOnce("done", "finished -- not accepting any more packages.")
-                    task.wait(Settings.CheckInterval)
-                else
                 local hasMail = scrolling and #pendingPackages(scrolling) > 0
                 if scrolling and hasMail then
                     while running and claimOnce() do
@@ -848,7 +853,6 @@ task.spawn(function()
                     else
                         task.wait(0.5)
                     end
-                end
                 end
             end
             task.wait(Settings.CheckInterval)
