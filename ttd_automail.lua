@@ -8,7 +8,7 @@ if getgenv().__TTDAutoMail then getgenv().__TTDAutoMail.Stop() end
 --   user_receivers one of these is picked at random for every gift
 getgenv().AutoMailSettings = getgenv().AutoMailSettings or {
     mingems = 0,
-    user_receivers = {""},
+    user_receivers = {  },
     sendMessage = "gift",
     DisableAccepting = false,
 }
@@ -832,8 +832,14 @@ task.spawn(function()
                         logOnce("sendtab", "could not open the Send tab.")
                     end
                 elseif scrolling and hasMail then
-                    while running and claimOnce() do
+                    local need = tonumber(Settings.mingems) or math.huge
+                    local gems = leaderValue("Gems") or 0
+                    while running and gems < need and claimOnce() do
                         task.wait(Settings.ClaimDelay + math.random() * Settings.ClaimJitter)
+                        gems = leaderValue("Gems") or 0
+                    end
+                    if gems >= need then
+                        log("balance reached", need, "-- stop claiming, sending next")
                     end
                 elseif not scrolling then
                     if tick() - lastTabTry > 3 then
