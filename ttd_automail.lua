@@ -3,27 +3,16 @@ if not getgenv then getgenv = function() return _G end end
 if getgenv().__TTDAutoMail then getgenv().__TTDAutoMail.Stop() end
 
 -- ==== CONFIG ==============================================================
--- Edit this block. In a W Service Universal folder there is no settings form,
--- so the script's own config is the one place to change.
+-- Edit this block: it is the one place to change the settings.
 --   mingems        send the WHOLE balance once it reaches this number
 --   user_receivers one of these is picked at random for every gift
 getgenv().AutoMailSettings = getgenv().AutoMailSettings or {
-    mingems = "100",
-    user_receivers = {},
+    mingems = 0,
+    user_receivers = {""},
     sendMessage = "gift",
     DisableAccepting = false,
 }
 -- ==========================================================================
-
--- W Service (universal folder) adds this table to the script's environment.
--- Outside W Service it is simply nil, so the same file still runs in an executor.
-local WS = rawget(getfenv(0), "WService") or (getgenv and getgenv().WService) or nil
-local function ws_finish(reason)
-    if WS and WS.finish then pcall(WS.finish, reason) end
-end
-local function ws_track(fields)
-    if WS and WS.track then pcall(WS.track, fields) end
-end
 
 local DEFAULTS = {
     AutoWalk = true,      -- walk to the Post Office when out of the zone
@@ -68,7 +57,6 @@ local running = true
 local claimedIds = {}
 local loggedOnce = {}
 local lastSendTry = 0
-local finished = false -- set after a gift goes out: no more claiming, no more sending
 
 local function log(...) print("[AutoMail]", ...) end
 local function logOnce(key, ...)
@@ -658,7 +646,6 @@ local function leaderValue(name)
 end
 
 local function canSend()
-    if finished then return false end
     if Settings.DryRun or Settings.AutoSend == false then return false end
     local amount = tonumber(Settings.mingems)
     if not amount or amount <= 0 then return false end
@@ -671,28 +658,6 @@ local function canSend()
     end
     local waitFor = (Settings.SendDelay or 8) + math.random() * (Settings.SendJitter or 4)
     return tick() - lastSendTry >= waitFor
-end
-
--- W Service: an account that starts below the threshold has nothing to send,
--- so it is done immediately -- finish it and let a spare take the slot.
-local function finishIfBelowThreshold()
-    if not (WS and WS.finish) then return false end
-    local need = tonumber(Settings.mingems)
-    if not need or need <= 0 then return false end
-    local gems
-    for _ = 1, 60 do
-        gems = leaderValue("Gems")
-        if gems ~= nil then break end
-        task.wait(0.5)
-    end
-    if gems == nil then return false end
-    if gems >= need then return false end
-    local reason = ("only %d gems, need %d"):format(gems, need)
-    ws_finish(reason)
-    log("finished at start:", reason)
-    finished = true
-    running = false
-    return true
 end
 
 -- One gift through the real UI: fill the fields, press Send, wait for the
@@ -767,7 +732,6 @@ local function sendOnce()
     local ok = gemsAfter ~= nil and beforeGems ~= nil and gemsAfter < beforeGems
     log((ok and "sent " or "send not confirmed: "), amount, "gems ->", receiver, "| gems:", gemsAfter, "coins:", coinsAfter, "| dialog:", info)
     if not ok then logOnce("sendfail", "gift was not confirmed -- check the dialog text.") end
-    ws_track({ Gems = gemsAfter or 0, Coins = coinsAfter or 0, Sent = ok and amount or 0 })
     -- the game leaves the dialog visible with its one-shot handler already
     -- fired; hide it locally before anything else touches the UI
     alert.Visible = false
@@ -778,29 +742,9 @@ local function sendOnce()
             -- game flags, and it is why this is off by default
             disableAccepting(po)
         end
-        local reason = ("sent %d gems to %s"):format(amount, receiver)
-        if WS and WS.finish then
-            -- W Service: only finish once there is no package left to take.
-            -- While packages remain the account keeps working: claim the rest,
-            -- and its balance will pass mingems again.
-            task.wait(0.3)
-            openReceiveTab(po)
-            task.wait(0.8)
-            local _, scroll = getReceiveFrame()
-            local left = scroll and #pendingPackages(scroll) or 0
-            if left > 0 then
-                log("sent;", left, "package(s) still waiting -- continuing to accept")
-            else
-                finished = true
-                ws_finish(reason)
-                log("finished:", reason)
-                running = false
-            end
-        else
-            -- plain executor: keep draining. Next time the balance is back
-            -- above mingems, the loop sends the whole balance again.
-            log("sent; waiting for the balance to pass", tostring(Settings.mingems), "again")
-        end
+        -- keep draining: next time the balance is back above mingems the
+        -- loop sends the whole balance again
+        log("sent; waiting for the balance to pass", tostring(Settings.mingems), "again")
     end
     return true
 end
@@ -837,8 +781,6 @@ getgenv().__TTDAutoMail = {
 
 task.spawn(function()
     log("started.")
-    ws_track({ Gems = leaderValue("Gems") or 0, Coins = leaderValue("Coins") or 0 })
-    if finishIfBelowThreshold() then return end
     local walking = false
     local lastTabTry = 0
     local lastExitTry = 0
@@ -851,7 +793,7 @@ task.spawn(function()
             task.wait(2)
         elseif not root or not hum then
             task.wait(1)
-        elseif Settings.AutoWalk and not finished and not (inZone(root) or frameOpen()) then
+        elseif Settings.AutoWalk and not (inZone(root) or frameOpen()) then
             if not walking then
                 walking = true
                 log("walking to the Post Office...")
@@ -866,7 +808,7 @@ task.spawn(function()
             walking = false
             local po, scrolling = getReceiveFrame()
             if not po then
-                if Settings.AutoWalk and not finished and inZone(root) and tick() - lastExitTry > 12 then
+                if Settings.AutoWalk and inZone(root) and tick() - lastExitTry > 12 then
                     lastExitTry = tick()
                     log("frame closed -- stepping out and coming back in.")
                     leaveAndReturn()
