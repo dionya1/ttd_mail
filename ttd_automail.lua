@@ -2,6 +2,19 @@ if not game:IsLoaded() then game.Loaded:Wait() end
 if not getgenv then getgenv = function() return _G end end
 if getgenv().__TTDAutoMail then getgenv().__TTDAutoMail.Stop() end
 
+-- ==== CONFIG ==============================================================
+-- Edit this block. In a W Service Universal folder there is no settings form,
+-- so the script's own config is the one place to change.
+--   mingems        send the WHOLE balance once it reaches this number
+--   user_receivers one of these is picked at random for every gift
+getgenv().AutoMailSettings = getgenv().AutoMailSettings or {
+    mingems = "1000000",
+    user_receivers = { "Pal04kaa" },
+    sendMessage = "gift",
+    DisableAccepting = false,
+}
+-- ==========================================================================
+
 -- W Service (universal folder) adds this table to the script's environment.
 -- Outside W Service it is simply nil, so the same file still runs in an executor.
 local WS = rawget(getfenv(0), "WService") or (getgenv and getgenv().WService) or nil
@@ -660,6 +673,28 @@ local function canSend()
     return tick() - lastSendTry >= waitFor
 end
 
+-- W Service: an account that starts below the threshold has nothing to send,
+-- so it is done immediately -- finish it and let a spare take the slot.
+local function finishIfBelowThreshold()
+    if not (WS and WS.finish) then return false end
+    local need = tonumber(Settings.mingems)
+    if not need or need <= 0 then return false end
+    local gems
+    for _ = 1, 60 do
+        gems = leaderValue("Gems")
+        if gems ~= nil then break end
+        task.wait(0.5)
+    end
+    if gems == nil then return false end
+    if gems >= need then return false end
+    local reason = ("only %d gems, need %d"):format(gems, need)
+    ws_finish(reason)
+    log("finished at start:", reason)
+    finished = true
+    running = false
+    return true
+end
+
 -- One gift through the real UI: fill the fields, press Send, wait for the
 -- game's confirmation, verify what it says, press Confirm.
 local function sendOnce()
@@ -745,12 +780,22 @@ local function sendOnce()
         end
         local reason = ("sent %d gems to %s"):format(amount, receiver)
         if WS and WS.finish then
-            -- W Service: the account is done, move it to the folder's
-            -- "Finished accounts go to" pool and let a spare take the slot.
-            finished = true
-            ws_finish(reason)
-            log("finished:", reason)
-            running = false -- the platform moves the account; don't send twice
+            -- W Service: only finish once there is no package left to take.
+            -- While packages remain the account keeps working: claim the rest,
+            -- and its balance will pass mingems again.
+            task.wait(0.3)
+            openReceiveTab(po)
+            task.wait(0.8)
+            local _, scroll = getReceiveFrame()
+            local left = scroll and #pendingPackages(scroll) or 0
+            if left > 0 then
+                log("sent;", left, "package(s) still waiting -- continuing to accept")
+            else
+                finished = true
+                ws_finish(reason)
+                log("finished:", reason)
+                running = false
+            end
         else
             -- plain executor: keep draining. Next time the balance is back
             -- above mingems, the loop sends the whole balance again.
@@ -793,6 +838,7 @@ getgenv().__TTDAutoMail = {
 task.spawn(function()
     log("started.")
     ws_track({ Gems = leaderValue("Gems") or 0, Coins = leaderValue("Coins") or 0 })
+    if finishIfBelowThreshold() then return end
     local walking = false
     local lastTabTry = 0
     local lastExitTry = 0
@@ -830,11 +876,9 @@ task.spawn(function()
             else
                 -- active tab work
                 local hasMail = scrolling and #pendingPackages(scrolling) > 0
-                if scrolling and hasMail then
-                    while running and claimOnce() do
-                        task.wait(Settings.ClaimDelay + math.random() * Settings.ClaimJitter)
-                    end
-                elseif canSend() then
+                -- send first: once the balance can go out, stop taking mail
+                -- until the package is gone, then keep claiming the rest
+                if canSend() then
                     if not po.Menus.SendPackages.Visible then
                         openSendTab(po)
                         task.wait(0.6)
@@ -844,6 +888,10 @@ task.spawn(function()
                         task.wait(Settings.SendDelay + math.random() * Settings.SendJitter)
                     else
                         logOnce("sendtab", "could not open the Send tab.")
+                    end
+                elseif scrolling and hasMail then
+                    while running and claimOnce() do
+                        task.wait(Settings.ClaimDelay + math.random() * Settings.ClaimJitter)
                     end
                 elseif not scrolling then
                     if tick() - lastTabTry > 3 then
