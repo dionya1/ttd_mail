@@ -8,6 +8,14 @@ local Settings = getgenv().AutoMailSettings or {
     ClaimJitter = 2.0,    -- extra random pause (s)
     DryRun = false,       -- true = log what would be claimed, click nothing
     AntiAfk = true,       -- stop Roblox's 20-minute idle kick
+
+    -- Sending ------------------------------------------------------------
+    AutoSend = true,                      -- send gifts when there is something to send
+    mingems = "1000000",                  -- start sending once the balance reaches this
+    user_receivers = { "" },              -- one receiver is picked at random each send
+    sendMessage = "gift",                 -- package message
+    SendDelay = 8,                        -- pause before the next send attempt (s)
+    SendJitter = 4,                       -- extra random pause before the next send (s)
 }
 
 local Players = game:GetService("Players")
@@ -22,6 +30,7 @@ local CANARY = "please ban me"
 local running = true
 local claimedIds = {}
 local loggedOnce = {}
+local lastSendTry = 0
 
 local function log(...) print("[AutoMail]", ...) end
 local function logOnce(key, ...)
@@ -54,8 +63,6 @@ end
 local canaryState = ensureFilter()
 
 -- 1b. anti-AFK --------------------------------------------------------------
--- Roblox fires LocalPlayer.Idled after ~2 minutes without input and kicks at
--- 20. A virtual right click on Idled counts as input and resets that timer.
 local afkConnection
 if Settings.AntiAfk ~= false then
     local VirtualUser = game:GetService("VirtualUser")
@@ -67,7 +74,6 @@ if Settings.AntiAfk ~= false then
 end
 
 -- 2. zone ------------------------------------------------------------------
-local lobby = nil -- the map currently replicated (Lobby in the lobby, other maps in a match)
 local zonePart
 task.spawn(function()
     while running do
@@ -83,9 +89,6 @@ task.spawn(function()
     end
 end)
 
--- Strictly inside the zone box, at least `inset` studs from every face.
--- The zone part is rotated (its local Y lies horizontal), so no per-axis
--- slack: the root must really be within the box the game checks against.
 local function inZone(rootOrPos, inset)
     if not zonePart or not zonePart.Parent or not rootOrPos then return false end
     local pos = typeof(rootOrPos) == "Vector3" and rootOrPos or rootOrPos.Position
@@ -97,8 +100,6 @@ local function inZone(rootOrPos, inset)
         and math.abs(rel.Z) <= half.Z
 end
 
--- The game opens the Post Office frame by itself once you are inside the
--- zone, so an open frame is as good as an exact position match.
 local function frameOpen()
     local gui = LP:FindFirstChild("PlayerGui")
     local lobbyGui = gui and gui:FindFirstChild("Lobby")
@@ -113,11 +114,6 @@ local function getCharacter()
 end
 
 -- 3. walking ---------------------------------------------------------------
--- Walking only (Humanoid:MoveTo), no CFrame changes. The zone's centre holds
--- the mailbox prop, so goals are points on the ground around it. A path is
--- tried with progressively thinner agents; while following it, stalls get a
--- jump, a real stuck or a Blocked path triggers a re-plan from where we are,
--- and if no path exists we head straight for it and steer around obstacles.
 local AGENTS = {
     { AgentRadius = 2,   AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 4 },
     { AgentRadius = 1.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 4 },
@@ -126,10 +122,6 @@ local AGENTS = {
 
 local function flat(v) return Vector3.new(v.X, 0, v.Z) end
 
--- Hazards: touch triggers in the lobby that move the player somewhere else
--- (portals, match lifts, the Trading Plaza portal, other area zones). Each
--- gets a local-only invisible solid block over it, so neither the pathfinder
--- nor a straight walk can step into it; paths that still cross one are dropped.
 local HAZARD_MARGIN = 2
 local hazards, blockerFolder = {}, nil
 
@@ -155,7 +147,7 @@ end
 local function buildHazards()
     if blockerFolder and blockerFolder.Parent then return end
     local stale = workspace:FindFirstChild("__AutoMailBlockers")
-    if stale then stale:Destroy() end -- left over from an earlier run
+    if stale then stale:Destroy() end
     hazards = {}
     blockerFolder = Instance.new("Folder")
     blockerFolder.Name = "__AutoMailBlockers"
@@ -164,7 +156,6 @@ local function buildHazards()
     for _, d in ipairs(map:GetDescendants()) do
         if isHazard(d) then
             table.insert(hazards, { cf = d.CFrame, size = d.Size })
-            -- don't wall the character in if it is already standing in one
             if not (root and insideBox(d.CFrame, d.Size, root.Position, HAZARD_MARGIN + 2)) then
                 local b = Instance.new("Part")
                 b.Anchored, b.CanCollide, b.CanTouch = true, true, false
@@ -203,7 +194,6 @@ local function rayParams()
     return params
 end
 
--- Ground points inside the zone, nearest side first.
 local function groundGoals(root)
     local params = rayParams()
     local bottom = zonePart.Position.Y - zonePart.Size.Y / 2
@@ -211,7 +201,6 @@ local function groundGoals(root)
     for _, radius in ipairs({ 4, 5, 3 }) do
         for i = 0, 7 do
             local a = i * math.pi / 4
-            -- world-horizontal offsets (the zone part itself is rotated)
             local probe = zonePart.Position + Vector3.new(math.cos(a) * radius, 0, math.sin(a) * radius)
             local hit = workspace:Raycast(probe + Vector3.new(0, 15, 0), Vector3.new(0, -60, 0), params)
             if hit and hit.Normal.Y > 0.7 and hit.Position.Y <= bottom + 4 then
@@ -251,7 +240,6 @@ local function unseat(hum)
     end
 end
 
--- "arrived" | "replan" | "stuck" | "dead"
 local function followPath(path, hum, root)
     local waypoints = path:GetWaypoints()
     local current, blocked = 1, false
@@ -276,7 +264,7 @@ local function followPath(path, hum, root)
                 lastPos, lastMove = root.Position, tick()
             elseif tick() - lastMove > 0.8 then
                 hum.Jump = true
-                hum:MoveTo(wp.Position) -- MoveTo times out after 8 s; re-issue
+                hum:MoveTo(wp.Position)
             end
             if tick() - lastMove > 3 or tick() - started > 10 then
                 return finish("stuck")
@@ -287,7 +275,6 @@ local function followPath(path, hum, root)
     return finish((inZone(root) or frameOpen()) and "arrived" or "replan")
 end
 
--- Step back and sideways a few studs, with a jump, to get off a snag.
 local function wiggle(hum, root)
     local look = flat(root.CFrame.LookVector)
     if look.Magnitude < 0.1 then look = Vector3.new(0, 0, 1) end
@@ -298,7 +285,6 @@ local function wiggle(hum, root)
     task.wait(0.8)
 end
 
--- No path: walk toward the goal, steering around whatever is in front.
 local function steerToward(goal, hum, root, seconds)
     local params = rayParams()
     local t = tick()
@@ -317,7 +303,7 @@ local function steerToward(goal, hum, root, seconds)
         end
         hum:MoveTo(root.Position + chosen * 8)
         if workspace:Raycast(root.Position - Vector3.new(0, 1.5, 0), chosen * 3, params) then
-            hum.Jump = true -- low step or curb
+            hum.Jump = true
         end
         task.wait(0.4)
     end
@@ -335,13 +321,11 @@ local function walkToPostOffice()
         hum, root = getCharacter()
         if not hum or not root or hum.Health <= 0 then return false end
         if inZone(root) or frameOpen() then return true end
-
         local path, goal = findPath(root)
         if path then
             logOnce("route", "route found:", #path:GetWaypoints(), "waypoints")
             local result = followPath(path, hum, root)
             if result == "arrived" then
-                -- keep walking to the goal point so we stand well inside, not on the edge
                 hum:MoveTo(goal)
                 local t = tick()
                 while running and tick() - t < 3 and flat(root.Position - goal).Magnitude > 1.5 do
@@ -359,7 +343,6 @@ local function walkToPostOffice()
             logOnce("pathfail", "no route from here -- walking straight and steering")
             steerToward(goal, hum, root, 4)
         end
-        -- after repeated trouble, walk a bit without a path to change the start point
         if failures >= 3 then
             failures = 0
             steerToward(goal, hum, root, 3)
@@ -368,9 +351,6 @@ local function walkToPostOffice()
     return inZone(root) or frameOpen()
 end
 
--- A ground point outside the zone, reachable in a straight line from here.
--- Used to step out and back in: the frame only opens on zone entry, so
--- leaving and returning is what re-opens it.
 local function findStepOutPoint(root)
     if not zonePart then return nil end
     local params = rayParams()
@@ -401,7 +381,6 @@ local function findStepOutPoint(root)
     return best
 end
 
--- Plain Humanoid:MoveTo to one point, re-issued so it never times out.
 local function walkToPoint(point, timeout)
     local hum, root = getCharacter()
     if not hum or not root then return false end
@@ -423,8 +402,6 @@ local function walkToPoint(point, timeout)
     return flat(root.Position - point).Magnitude < 3
 end
 
--- Out of the zone, short pause, back to the Post Office: the game re-opens
--- the frame on entry. Walking only, same as a player.
 local function leaveAndReturn()
     local hum, root = getCharacter()
     if not hum or not root then return false end
@@ -454,8 +431,6 @@ local function getReceiveFrame()
     return po, rp:FindFirstChild("ScrollingFrame")
 end
 
--- The frame opens on the Send tab; switch to Packages (receive) through the
--- tab button's own handler, exactly like a click does.
 local function openReceiveTab(po)
     local holder = po.ButtonSelection and po.ButtonSelection:FindFirstChild("Packages")
     local button = holder and holder:FindFirstChild("Packages")
@@ -529,7 +504,163 @@ local function claimOnce()
     return true
 end
 
--- 6. loop ------------------------------------------------------------------
+-- 6. send -------------------------------------------------------------------
+local function getSendFrame()
+    local gui = LP:FindFirstChild("PlayerGui")
+    local lobbyGui = gui and gui:FindFirstChild("Lobby")
+    local po = lobbyGui and lobbyGui:FindFirstChild("PostOffice")
+    if not po or not po.Visible then return nil, nil end
+    local sp = po.Menus and po.Menus:FindFirstChild("SendPackages")
+    if not sp or not sp.Visible then return po, nil end
+    return po, sp
+end
+
+local function openSendTab(po)
+    local holder = po.ButtonSelection and po.ButtonSelection:FindFirstChild("Send")
+    local button = holder and holder:FindFirstChild("SendButton")
+    if not button then return false end
+    local connections = getconnections(button.Activated)
+    if #connections == 0 then return false end
+    local before = getthreadidentity()
+    setthreadidentity(2)
+    local ok = pcall(function()
+        for _, connection in ipairs(connections) do
+            connection.Function(button)
+            task.wait(0.05 + math.random() * 0.05)
+        end
+    end)
+    setthreadidentity(before)
+    return ok
+end
+
+-- Click a button the way the engine does: every Activated handler runs, in
+-- its own thread (game handlers can yield while they wait on a dialog).
+local function clickButton(button)
+    local connections = getconnections(button.Activated)
+    if #connections == 0 then return false end
+    task.spawn(function()
+        local before = getthreadidentity()
+        setthreadidentity(2)
+        for _, connection in ipairs(connections) do
+            pcall(connection.Function, button)
+            task.wait(0.08)
+        end
+        setthreadidentity(before)
+    end)
+    return true
+end
+
+local function chooseReceiver()
+    local list = {}
+    for _, name in ipairs(Settings.user_receivers or {}) do
+        if type(name) == "string" and name:match("%S") then
+            table.insert(list, (name:gsub("^%s+", ""):gsub("%s+$", "")))
+        end
+    end
+    if #list == 0 then return nil end
+    return list[math.random(1, #list)]
+end
+
+local function leaderValue(name)
+    local stats = LP:FindFirstChild("leaderstats")
+    local value = stats and stats:FindFirstChild(name)
+    return value and value.Value or nil
+end
+
+local function canSend()
+    if Settings.DryRun or Settings.AutoSend == false then return false end
+    local amount = tonumber(Settings.mingems)
+    if not amount or amount <= 0 then return false end
+    local gems = leaderValue("Gems")
+    local coins = leaderValue("Coins")
+    if not gems or gems < amount then return false end
+    if coins and coins < 100 then
+        logOnce("nocoins", "not enough coins for the 100-coin fee.")
+        return false
+    end
+    local waitFor = (Settings.SendDelay or 8) + math.random() * (Settings.SendJitter or 4)
+    return tick() - lastSendTry >= waitFor
+end
+
+-- One gift through the real UI: fill the fields, press Send, wait for the
+-- game's confirmation, verify what it says, press Confirm.
+local function sendOnce()
+    if not running then return false end
+    local po, sp = getSendFrame()
+    if not sp then return false end
+
+    local receiver = chooseReceiver()
+    if not receiver then
+        logOnce("norecv", "user_receivers has no names.")
+        return false
+    end
+    -- Everything on the balance goes out in one package.
+    local amount = leaderValue("Gems")
+    if not amount or amount <= 0 then return false end
+
+    if Settings.DryRun then
+        log("dry run: would send", amount, "gems to", receiver)
+        lastSendTry = tick()
+        return true
+    end
+
+    local alert = po.Menus.Alerts.ConfirmSend
+
+    local beforeGems = amount
+    local gemBox = sp.YourGems.GemAmount.GemAmount
+    local user = sp.SendingFrame.Username
+    local msg = sp.SendingFrame.MessageBox
+    user.Text = receiver
+    msg.Text = Settings.sendMessage or "gift"
+
+    -- The game only arms the gem amount after a real focus/blur cycle on
+    -- the box: focus, type, blur, then leave the value in place for the
+    -- Send handler to read. Without this the Send click is silently ignored.
+    gemBox:CaptureFocus()
+    task.wait(0.12)
+    gemBox.Text = tostring(amount)
+    task.wait(0.12)
+    gemBox:ReleaseFocus(true)
+    task.wait(0.15)
+    gemBox.Text = tostring(amount)
+    task.wait(0.1)
+
+    lastSendTry = tick()
+    clickButton(sp.SendingFrame.Send.SendButton)
+
+    local started = tick()
+    local matched = false
+    local info = ""
+    while running and tick() - started < 8 do
+        if alert.Visible then
+            info = alert.Info and alert.Info.Text or ""
+            if info:find(receiver, 1, true) and info:find(tostring(amount), 1, true) then
+                matched = true
+                break
+            end
+        end
+        task.wait(0.15)
+    end
+    if not matched then
+        logOnce("nosend", "no confirmation dialog -- rank limit or rejected target.")
+        return false
+    end
+
+    clickButton(alert.Options.Confirm)
+    task.wait(2.5)
+
+    local gemsAfter = leaderValue("Gems")
+    local coinsAfter = leaderValue("Coins")
+    local ok = gemsAfter ~= nil and beforeGems ~= nil and gemsAfter < beforeGems
+    log((ok and "sent " or "send not confirmed: "), amount, "gems ->", receiver, "| gems:", gemsAfter, "coins:", coinsAfter, "| dialog:", info)
+    if not ok then logOnce("sendfail", "gift was not confirmed -- check the dialog text.") end
+    -- the game leaves the dialog visible with its one-shot handler already
+    -- fired; hide it locally so the next Send starts from a clean dialog
+    alert.Visible = false
+    return true
+end
+
+-- 7. loop ------------------------------------------------------------------
 getgenv().__TTDAutoMail = {
     Stop = function()
         running = false
@@ -540,6 +671,9 @@ getgenv().__TTDAutoMail = {
     Status = function()
         local hum, root = getCharacter()
         local _, scrolling = getReceiveFrame()
+        local gui = LP:FindFirstChild("PlayerGui")
+        local lobbyGui = gui and gui:FindFirstChild("Lobby")
+        local po = lobbyGui and lobbyGui:FindFirstChild("PostOffice")
         return {
             running = running,
             canaryBlocked = canaryState.blocked,
@@ -549,6 +683,9 @@ getgenv().__TTDAutoMail = {
             pending = scrolling and #pendingPackages(scrolling) or 0,
             position = root and tostring(root.Position) or nil,
             health = hum and hum.Health or nil,
+            sendTab = po and po.Menus and po.Menus.SendPackages.Visible or false,
+            gems = leaderValue("Gems"),
+            coins = leaderValue("Coins"),
         }
     end,
 }
@@ -582,8 +719,6 @@ task.spawn(function()
             walking = false
             local po, scrolling = getReceiveFrame()
             if not po then
-                -- Frame closed while standing in the zone. The game only opens
-                -- it on entry, so step out and walk back in to get it fresh.
                 if Settings.AutoWalk and inZone(root) and tick() - lastExitTry > 12 then
                     lastExitTry = tick()
                     log("frame closed -- stepping out and coming back in.")
@@ -591,23 +726,36 @@ task.spawn(function()
                 else
                     logOnce("closed", "at the Post Office, waiting for the game to open the frame.")
                 end
-            elseif not scrolling then
-                if tick() - lastTabTry > 3 then
-                    lastTabTry = tick()
-                    if openReceiveTab(po) then
-                        logOnce("tab", "switched to the Packages (receive) tab.")
-                    else
-                        logOnce("tabfail", "could not find the Packages tab button.")
-                    end
-                    task.wait(0.8)
-                else
-                    task.wait(0.5)
-                end
             else
-                loggedOnce.closed = nil
-                loggedOnce.tab = nil
-                while running and claimOnce() do
-                    task.wait(Settings.ClaimDelay + math.random() * Settings.ClaimJitter)
+                -- active tab work
+                local hasMail = scrolling and #pendingPackages(scrolling) > 0
+                if scrolling and hasMail then
+                    while running and claimOnce() do
+                        task.wait(Settings.ClaimDelay + math.random() * Settings.ClaimJitter)
+                    end
+                elseif canSend() then
+                    if not po.Menus.SendPackages.Visible then
+                        openSendTab(po)
+                        task.wait(0.6)
+                    end
+                    if po.Menus.SendPackages.Visible then
+                        sendOnce()
+                        task.wait(Settings.SendDelay + math.random() * Settings.SendJitter)
+                    else
+                        logOnce("sendtab", "could not open the Send tab.")
+                    end
+                elseif not scrolling then
+                    if tick() - lastTabTry > 3 then
+                        lastTabTry = tick()
+                        if openReceiveTab(po) then
+                            logOnce("tab", "switched to the Packages (receive) tab.")
+                        else
+                            logOnce("tabfail", "could not find the Packages tab button.")
+                        end
+                        task.wait(0.6)
+                    else
+                        task.wait(0.5)
+                    end
                 end
             end
             task.wait(Settings.CheckInterval)
